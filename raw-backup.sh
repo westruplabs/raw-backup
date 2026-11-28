@@ -50,6 +50,13 @@ FORCE_VERIFY=0
 PV_CHECKED=0; PV_BAD=0; PV_FIXED=0
 LOCK_DIR="/tmp/raw-backup-$(id -u).lock"
 STATUS_FILE="$HOME/Library/Logs/raw-backup.status"
+SUPPORT_DIR="$HOME/Library/Application Support/raw-backup"
+APP_PID_FILE="$SUPPORT_DIR/app.pid"          # written by the Raw Backup app while it runs
+LAST_RUN_FILE="$SUPPORT_DIR/last-run.tsv"    # machine-readable result of the last run (for the app)
+REQUEST_MODE=0                               # 1 = started by the app (--request)
+APP_UI=0                                     # 1 = the app shows progress, so no Terminal window
+RUN_RECORDS=""
+RUN_MODE=""
 EXCLUDE_RE='/(\.DS_Store|\._[^/]*|\.Spotlight-V100|\.Trashes|\.fseventsd|\.TemporaryItems|\.DocumentRevisions-V100|\.raw-backup|@eaDir|#recycle)(/|$)'
 PARTIAL_SUFFIX=".rbpartial"
 OS="$(uname)"
@@ -79,7 +86,33 @@ MILESTONE_MIN_BYTES=$((2 * 1024 * 1024 * 1024))   # 25/50/75 % notifications onl
 log() {
     mkdir -p "$(dirname "$LOG_FILE")" 2>/dev/null
     printf '%s  %s\n' "$(date '+%Y-%m-%d %H:%M:%S')" "$*" >> "$LOG_FILE"
-    if [ -t 1 ]; then printf '\r\033[K%s\n' "$*"; fi
+    if [ -t 1 ]; then printf '\r\033[K%s\n' "$*"
+    elif [ "$REQUEST_MODE" = 1 ]; then printf '%s\n' "$*"; fi
+}
+
+app_running() {
+    local p
+    p=$(cat "$APP_PID_FILE" 2>/dev/null || true)
+    [ -n "$p" ] && kill -0 "$p" 2>/dev/null
+}
+
+# Records for the app: one line per job (J) or event (E)
+run_event() {  # $1 code, $2 $3 optional values
+    RUN_RECORDS="$RUN_RECORDS$(printf 'E\t%s\t%s\t%s\t%s' "$1" "$JOB_LABEL" "${2:-}" "${3:-}")"$'\n'
+}
+
+write_last_run() {
+    [ -n "$RUN_RECORDS" ] && [ "$RUN_MODE" != "dry" ] || return 0
+    mkdir -p "$SUPPORT_DIR" 2>/dev/null
+    { printf 'T\t%s\t%s\n' "$(date +%s)" "$RUN_MODE"; printf '%s' "$RUN_RECORDS"; } > "$LAST_RUN_FILE.tmp" 2>/dev/null \
+        && mv -f "$LAST_RUN_FILE.tmp" "$LAST_RUN_FILE"
+    return 0
+}
+
+request_finish() {
+    [ "$REQUEST_MODE" = 1 ] || return 0
+    echo "$1" > "$SUPPORT_DIR/request.done" 2>/dev/null
+    return 0
 }
 
 notify() {  # $1 title, $2 message
@@ -350,7 +383,7 @@ migrate_legacy_meta() {
 # ---------------------------------------------------------------- progress
 
 progress_start() {  # $1 label, $2 file count, $3 byte count
-    PROG_LABEL="[$JOB_LABEL] $1"; PROG_TOTAL_FILES="$2"; PROG_TOTAL_BYTES="$3"
+    PROG_LABEL="[$JOB_LABEL] $1"; PROG_PHASE="$1"; PROG_TOTAL_FILES="$2"; PROG_TOTAL_BYTES="$3"
     PROG_DONE_FILES=0; PROG_DONE_BYTES=0; PROG_START=$SECONDS
     PROG_LAST_WRITE=-10; PROG_NEXT_MILESTONE=25
     mkdir -p "$(dirname "$STATUS_FILE")" 2>/dev/null
@@ -384,24 +417,27 @@ progress_show() {
                 else eta = sprintf("about %d h %d min left", int(r / 3600), int((r - int(r / 3600) * 3600) / 60))
             } else eta = "estimating time..."
             speed = (rate > 0) ? h(rate) "/s" : "-"
-            printf "%d\t[%s] %3d%%  %s of %s  %s  %s  (%d/%d files)\t%d%% done, %s of %s. %s.\t%s\t%s\t%s\t%s\t%s",
+            rem = (fd >= ft) ? 0 : ((rate > 0 && d > 0 && e >= 3) ? int((t - d) / rate) : -1)
+            printf "%d\t[%s] %3d%%  %s of %s  %s  %s  (%d/%d files)\t%d%% done, %s of %s. %s.\t%s\t%s\t%s\t%s\t%s\t%.0f\t%.0f\t%.0f\t%d",
                 int(pct), bar, pct, h(d), h(t), speed, eta, fd, ft, int(pct), h(d), h(t), eta,
-                bar, h(d), h(t), speed, eta
+                bar, h(d), h(t), speed, eta, d, t, rate, rem
         }')
-    local bar dh th sp eta
-    IFS=$'\t' read -r pct long short bar dh th sp eta <<< "$out"
+    local bar dh th sp eta rd rt rr rm
+    IFS=$'\t' read -r pct long short bar dh th sp eta rd rt rr rm <<< "$out"
 
     if [ -t 1 ]; then
         printf '\r%s %s\033[K' "$PROG_LABEL" "$long"
     fi
     # Status file for 'raw-backup.sh --status' (at most every 2 seconds)
     if [ $((SECONDS - PROG_LAST_WRITE)) -ge 2 ] || [ "$PROG_DONE_FILES" -ge "$PROG_TOTAL_FILES" ]; then
-        { printf 'P\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n' "$PROG_LABEL" "$long" "$bar" "$pct" \
-              "$dh" "$th" "$sp" "$eta" "$PROG_DONE_FILES" "$PROG_TOTAL_FILES" > "$STATUS_FILE"; } 2>/dev/null
+        # P label long bar pct done total speed eta files totalfiles | doneB totalB rateB/s remS phase job isNAS
+        { printf 'P\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n' "$PROG_LABEL" "$long" "$bar" "$pct" \
+              "$dh" "$th" "$sp" "$eta" "$PROG_DONE_FILES" "$PROG_TOTAL_FILES" \
+              "$rd" "$rt" "$rr" "$rm" "$PROG_PHASE" "$JOB_LABEL" "$JOB_IS_NET" > "$STATUS_FILE"; } 2>/dev/null
         PROG_LAST_WRITE=$SECONDS
     fi
     # Notifications at 25/50/75 % when running in the background
-    if [ ! -t 1 ] && [ "$PROGRESS_OPENED" != 1 ] && [ "$PROG_TOTAL_BYTES" -ge "$MILESTONE_MIN_BYTES" ]; then
+    if [ ! -t 1 ] && [ "$PROGRESS_OPENED" != 1 ] && [ "$APP_UI" != 1 ] && [ "$PROG_TOTAL_BYTES" -ge "$MILESTONE_MIN_BYTES" ]; then
         while [ "$PROG_NEXT_MILESTONE" -lt 100 ] && [ "$pct" -ge "$PROG_NEXT_MILESTONE" ]; do
             notify "$APP: $PROG_LABEL" "$short"
             PROG_NEXT_MILESTONE=$((PROG_NEXT_MILESTONE + 25))
@@ -412,9 +448,10 @@ progress_show() {
 progress_end() { [ -t 1 ] && printf '\n'; return 0; }
 
 # A one-line status message for --status and the progress window ("Preparing...", etc.)
-status_note() {
+# N text code job value1 value2 isNAS
+status_note() {  # $1 text, $2 code, $3 $4 values
     mkdir -p "$(dirname "$STATUS_FILE")" 2>/dev/null
-    { printf 'N\t%s\n' "$1" > "$STATUS_FILE"; } 2>/dev/null
+    { printf 'N\t%s\t%s\t%s\t%s\t%s\t%s\n' "$1" "${2:-}" "$JOB_LABEL" "${3:-}" "${4:-}" "$JOB_IS_NET" > "$STATUS_FILE"; } 2>/dev/null
 }
 
 backup_running() {
@@ -442,6 +479,7 @@ show_status() {
 open_progress_window() {
     [ "$PROGRESS_WINDOW" = "true" ] || return 0
     [ "$PROGRESS_OPENED" = 1 ] && return 0
+    [ "$APP_UI" = 1 ] && return 0              # the Raw Backup app shows progress itself
     [ -t 1 ] && return 0                       # already running in a terminal
     command -v open >/dev/null 2>&1 || return 0
     PROGRESS_OPENED=1
@@ -464,7 +502,7 @@ watch_progress() {
     while backup_running; do
         printf '\033[H\033[J'
         printf '%s – backup in progress\n\n' "$APP"
-        if [ -f "$STATUS_FILE" ] && IFS=$'\t' read -r kind label long bar pct dh th sp eta fd ft < "$STATUS_FILE"; then
+        if [ -f "$STATUS_FILE" ] && IFS=$'\t' read -r kind label long bar pct dh th sp eta fd ft _ < "$STATUS_FILE"; then
             if [ "$kind" = "P" ]; then
                 printf '  %s\n\n' "$label"
                 printf '  [%s] %s%%\n\n' "$bar" "$pct"
@@ -644,6 +682,7 @@ remove_gone_dirs() {
 mirror_delete() {
     if [ -s "$JW/src.err" ]; then
         log "[$JOB_LABEL] Mirror: part of the source could not be read - nothing deleted this time."
+        run_event mirror_unreadable
         return 0
     fi
     if [ ! -s "$JW/todelete.lst" ]; then remove_gone_dirs; return 0; fi
@@ -653,14 +692,15 @@ mirror_delete() {
     total=$(wc -l < "$JW/dst.lst" | tr -d ' ')
     pct=$(( total > 0 ? n * 100 / total : 100 ))
     if [ "$pct" -gt "$MIRROR_MAX_DELETE_PERCENT" ]; then
-        status_note "Waiting for your answer: delete $n files from $VOLUME_NAME?"
+        status_note "Waiting for your answer: delete $n files from $VOLUME_NAME?" mirrorask "$n" "$bytes"
         if ! ask_choice "Delete $n files ($(human "$bytes")) from $VOLUME_NAME that are no longer in $(basename "$SRC")? That is $pct% of the copy." "Keep them" "Delete"; then
             log "[$JOB_LABEL] Mirror: $n files ($pct% of the copy) NOT deleted - you chose to keep them (or did not answer)."
+            run_event mirror_kept "$n" "$pct"
             notify "$APP: $JOB_LABEL" "Kept $n files that are no longer in $(basename "$SRC") ($pct% of the copy)."
             return 0
         fi
     fi
-    status_note "[$JOB_LABEL] Removing $n files that are no longer in the source..."
+    status_note "[$JOB_LABEL] Removing $n files that are no longer in the source..." mirrordelete "$n" "$bytes"
     log "[$JOB_LABEL] Mirror: deleting $n files ($(human "$bytes")) that are no longer in the source:"
     cut -f2 "$JW/todelete.lst" | sed 's/^/    - /' >> "$LOG_FILE"
     : > "$JW/deleted.paths"
@@ -914,7 +954,7 @@ run_job() {
     find "$DEST" -name "*$PARTIAL_SUFFIX" -type f -delete 2>/dev/null
 
     log "=== Start ($mode): $SRC -> $DEST"
-    status_note "[$JOB_LABEL] Preparing (comparing files)..."
+    status_note "[$JOB_LABEL] Preparing (comparing files)..." prepare
     case "$mode" in
         verify) do_verify_all; rc=$?; did_verify=true ;;
         verifynew) do_verify_pending; rc=$? ;;
@@ -951,6 +991,12 @@ run_job() {
         notify "$APP done ✓" "[$JOB_LABEL] $summary"
     fi
     log "[$JOB_LABEL] $summary"
+    local fast=0
+    [ "$JOB_IS_NET" = 1 ] && [ "$NAS_VERIFY_AFTER_COPY" != "true" ] && [ "$mode" = "sync" ] && fast=1
+    # J job isNAS mode rc copied bytes deleted delbytes failed secs fullcheck checked bad fixed fast
+    RUN_RECORDS="$RUN_RECORDS$(printf 'J\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s' \
+        "$JOB_LABEL" "$JOB_IS_NET" "$mode" "$rc" "$COPIED" "$COPIED_BYTES" "$DELETED" "$DELETED_BYTES" \
+        "$FAILED" "$secs" "$did_verify" "$PV_CHECKED" "$PV_BAD" "$PV_FIXED" "$fast")"$'\n'
     is_mounted && printf '%s  %s  %s  %s\n' "$(date '+%Y-%m-%d %H:%M')" "$(hostname -s)" "$SRC -> $DEST_SUBDIR" "$summary" >> "$HISTORY"
     return $rc
 }
@@ -984,7 +1030,8 @@ EOF
 run_nas_jobs() {
     local mode="$1" ask="$2" i url mp rc overall=0 n=0 files=0 bytes=0 runnable=" "
     local unreachable=$'\n' failed_mount=$'\n'
-    status_note "Checking the NAS..."
+    JOB_LABEL=""; JOB_IS_NET=1
+    status_note "Checking the NAS..." nascheck
     if [ "$mode" = "verifynew" ]; then
         local pf
         pf=$(pending_total); pf="${pf%%$'\t'*}"
@@ -1002,10 +1049,12 @@ run_nas_jobs() {
         if [ -z "$mp" ]; then
             if ! reachable "$url"; then
                 log "[$JOB_LABEL] NAS not reachable - skipped this time."
+                run_event nas_unreachable
                 unreachable="$unreachable$url"$'\n'; continue
             fi
             if ! mp=$(net_mount "$url"); then
                 log "[$JOB_LABEL] ERROR: could not mount $url (is the password saved in the keychain?)"
+                run_event nas_mount_failed
                 failed_mount="$failed_mount$url"$'\n'; overall=1; continue
             fi
             NAS_MOUNTED_BY_US="$NAS_MOUNTED_BY_US$mp"$'\n'
@@ -1020,7 +1069,7 @@ run_nas_jobs() {
         fi
     done
 
-    [ "$n" -gt 0 ] || { [ -t 1 ] && echo "No NAS jobs configured."; return 0; }
+    [ "$n" -gt 0 ] || { { [ -t 1 ] || [ "$REQUEST_MODE" = 1 ]; } && echo "No NAS jobs configured."; return 0; }
     if [ "$runnable" = " " ]; then
         local why="not reachable"; [ "$failed_mount" != $'\n' ] && why="could not be mounted"
         notify "$APP" "NAS $why - skipped. Run with --nas later."
@@ -1031,12 +1080,15 @@ run_nas_jobs() {
     if [ "$ask" = "ask" ] && [ "$mode" = "sync" ]; then
         if [ "$files" -eq 0 ]; then
             log "NAS: everything is already up to date."
+            run_event nas_uptodate
             net_unmount_ours
             return $overall
         fi
-        status_note "Waiting for your answer: upload $files files ($(human "$bytes")) to the NAS?"
+        JOB_LABEL=""
+        status_note "Waiting for your answer: upload $files files ($(human "$bytes")) to the NAS?" nasask "$files" "$bytes"
         if ! ask_upload "Upload $files files ($(human "$bytes")) to the NAS now?"; then
             log "NAS: upload of $files files ($(human "$bytes")) skipped (not now). Run 'raw-backup.sh --nas' later."
+            run_event nas_skipped "$files" "$bytes"
             net_unmount_ours
             return $overall
         fi
@@ -1054,7 +1106,7 @@ run_nas_jobs() {
 
 # ---------------------------------------------------------------- main
 
-main() {
+run_main() {
     local mode="sync" target="usb" arg
     for arg in "$@"; do
         case "$arg" in
@@ -1072,6 +1124,8 @@ main() {
     done
 
     load_jobs
+    RUN_MODE="$mode"
+    app_running && APP_UI=1
 
     local i any=false
     if [ "$target" = "usb" ]; then
@@ -1081,7 +1135,7 @@ main() {
             is_mounted "$VOLUMES_ROOT/${JOB_VOL[$i]}" && { any=true; break; }
         done
         if [ "$any" = false ]; then
-            [ -t 1 ] && echo "None of the configured drives is mounted. (raw-backup.sh --list shows the jobs.)"
+            { [ -t 1 ] || [ "$REQUEST_MODE" = 1 ]; } && echo "None of the configured drives is mounted. (raw-backup.sh --list shows the jobs.)"
             exit 0
         fi
     fi
@@ -1090,8 +1144,8 @@ main() {
         acquire_lock || { log "Another run is already in progress - exiting."; exit 0; }
     fi
     WORK=$(mktemp -d "${TMPDIR:-/tmp}/raw-backup.XXXXXX")
-    trap 'save_progress; net_unmount_ours; cleanup' EXIT
-    trap 'log "Stopped by user."; exit 130' INT TERM
+    trap '_rc=$?; write_last_run; save_progress; net_unmount_ours; cleanup; request_finish $_rc' EXIT
+    trap 'log "Stopped by user."; run_event stopped; exit 130' INT TERM
 
     if [ "$target" = "nas" ]; then
         run_nas_jobs "$mode" "no-ask"; exit $?
@@ -1132,6 +1186,30 @@ main() {
         esac
     fi
     exit $overall
+}
+
+# The app starts runs through a second LaunchAgent that calls "--request": the
+# options are read from a file, output goes to request.out, and request.done gets
+# the exit code. Runs therefore have the same macOS permissions as automatic ones.
+main() {
+    if [ "${1:-}" = "--request" ]; then
+        local req="$SUPPORT_DIR/request.args" a args=()
+        mkdir -p "$SUPPORT_DIR"
+        if [ -f "$req" ]; then
+            while IFS= read -r a || [ -n "$a" ]; do
+                case "$a" in
+                    --nas|--dry-run|--verify-all|--verify-new) args+=("$a") ;;
+                esac
+            done < "$req"
+            rm -f "$req"
+        fi
+        REQUEST_MODE=1
+        exec > "$SUPPORT_DIR/request.out" 2>&1
+        trap 'request_finish $?' EXIT
+        run_main ${args[@]+"${args[@]}"}
+        exit $?
+    fi
+    run_main "$@"
 }
 
 main "$@"
