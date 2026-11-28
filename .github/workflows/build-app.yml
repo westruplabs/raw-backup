@@ -15,8 +15,20 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
+      - name: Unit tests (config parsing, texts)
+        run: cd app && swift test
+
       - name: Build Raw Backup.app
         run: VERSION="1.0.${{ github.run_number }}" bash app/build.sh
+
+      - name: Smoke test - the app starts and keeps running
+        run: |
+          "app/build/Raw Backup.app/Contents/MacOS/RawBackup" &
+          PID=$!
+          sleep 10
+          kill -0 $PID && echo "App is running after 10 s"
+          test -f "$HOME/Library/Application Support/raw-backup/app.pid" && echo "app.pid written"
+          kill $PID
 
       - uses: actions/upload-artifact@v4
         with:
