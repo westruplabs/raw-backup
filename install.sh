@@ -61,6 +61,8 @@ cat > "$PLIST" <<EOF
     </array>
     <key>StartOnMount</key>
     <true/>
+    <key>ProcessType</key>
+    <string>Interactive</string>
     <key>StandardOutPath</key>
     <string>$HOME/Library/Logs/raw-backup.launchd.log</string>
     <key>StandardErrorPath</key>

@@ -14,7 +14,7 @@ enum Installer {
         guard fm.fileExists(atPath: Paths.script.path),
               fm.fileExists(atPath: Paths.agentPlist.path),
               fm.fileExists(atPath: Paths.requestPlist.path) else { return .notInstalled }
-        if scriptOutdated() { return .outdated }
+        if scriptOutdated() || agentOutdated(main: true) || agentOutdated(main: false) { return .outdated }
         return .installed
     }
 
@@ -26,22 +26,21 @@ enum Installer {
 
     static func install() throws {
         try installScript()
-        try writeAgent(label: Paths.agentLabel, url: Paths.agentPlist, extraArgs: [], startOnMount: true)
-        try writeAgent(label: Paths.requestLabel, url: Paths.requestPlist, extraArgs: ["--request"], startOnMount: false)
-        load(Paths.agentPlist)
-        load(Paths.requestPlist)
+        for main in [true, false] {
+            try writeAgent(main: main)
+            load(main ? Paths.agentPlist : Paths.requestPlist)
+        }
     }
 
-    /// Called at start and now and then: keeps the script up to date with the app,
-    /// and adds the request agent to an installation made with install.sh.
+    /// Called at start and now and then while no backup runs: keeps the script and
+    /// the LaunchAgents up to date with the app (also for installs made with install.sh).
     static func autoUpdate(backupRunning: Bool) {
         let fm = FileManager.default
         guard fm.fileExists(atPath: Paths.agentPlist.path) else { return }   // never installed: leave it to the user
-        if !backupRunning && scriptOutdated() { try? installScript() }
-        if !fm.fileExists(atPath: Paths.requestPlist.path) {
-            if (try? writeAgent(label: Paths.requestLabel, url: Paths.requestPlist, extraArgs: ["--request"], startOnMount: false)) != nil {
-                load(Paths.requestPlist)
-            }
+        guard !backupRunning else { return }                                // reloading would stop a running backup
+        if scriptOutdated() { try? installScript() }
+        for main in [true, false] where agentOutdated(main: main) {
+            if (try? writeAgent(main: main)) != nil { load(main ? Paths.agentPlist : Paths.requestPlist) }
         }
     }
 
@@ -56,19 +55,34 @@ enum Installer {
         try fm.setAttributes([.posixPermissions: 0o755], ofItemAtPath: Paths.script.path)
     }
 
-    private static func writeAgent(label: String, url: URL, extraArgs: [String], startOnMount: Bool) throws {
+    /// ProcessType Interactive: without it, macOS throttles CPU and I/O of LaunchAgents,
+    /// which made uploads to the NAS several times slower than a copy in Finder.
+    private static func agentDefinition(main: Bool) -> [String: Any] {
         var plist: [String: Any] = [
-            "Label": label,
-            "ProgramArguments": ["/bin/bash", Paths.script.path] + extraArgs,
+            "Label": main ? Paths.agentLabel : Paths.requestLabel,
+            "ProgramArguments": ["/bin/bash", Paths.script.path] + (main ? [] : ["--request"]),
+            "ProcessType": "Interactive",
             "StandardOutPath": Paths.launchdLog.path,
             "StandardErrorPath": Paths.launchdLog.path,
         ]
-        if startOnMount { plist["StartOnMount"] = true }
+        if main { plist["StartOnMount"] = true }
+        return plist
+    }
+
+    private static func agentOutdated(main: Bool) -> Bool {
+        let url = main ? Paths.agentPlist : Paths.requestPlist
+        guard let data = try? Data(contentsOf: url),
+              let current = try? PropertyListSerialization.propertyList(from: data, format: nil) as? NSDictionary
+        else { return true }
+        return !current.isEqual(to: agentDefinition(main: main))
+    }
+
+    private static func writeAgent(main: Bool) throws {
         let fm = FileManager.default
         try fm.createDirectory(at: Paths.launchAgents, withIntermediateDirectories: true)
         try fm.createDirectory(at: Paths.logs, withIntermediateDirectories: true)
-        let data = try PropertyListSerialization.data(fromPropertyList: plist, format: .xml, options: 0)
-        try data.write(to: url, options: .atomic)
+        let data = try PropertyListSerialization.data(fromPropertyList: agentDefinition(main: main), format: .xml, options: 0)
+        try data.write(to: main ? Paths.agentPlist : Paths.requestPlist, options: .atomic)
     }
 
     private static func load(_ plist: URL) {
