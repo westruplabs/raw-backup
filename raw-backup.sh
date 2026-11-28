@@ -30,6 +30,9 @@ NAS_UPLOAD=ask              # NAS jobs after a USB backup: ask | auto | off  (of
 NAS_ASK_TIMEOUT=120         # seconds to wait for an answer; no answer = skip the NAS this time
 NAS_FULL_VERIFY_DAYS=0      # full read-back of NAS copies every N days (0 = only with --nas --verify-all)
 NAS_MOUNT_TIMEOUT=60        # seconds to wait for the NAS share to mount
+NAS_PARALLEL=8              # files uploaded to a NAS at the same time (1 = one at a time).
+                            # Each file costs several round trips to the NAS, so small files
+                            # over the internet are much faster when several go at once.
 NAS_VERIFY_AFTER_COPY=true  # read each file back from the NAS after upload (false = faster;
                             # checksums are still saved and checked by --nas --verify-all)
 # Legacy single-job settings (v1). Still honoured if JOBS is empty.
@@ -595,13 +598,59 @@ copy_verified() {  # $1 = relative path
 # Merges new checksums into the manifest (replacing old lines for the same file)
 merge_manifest() {
     [ -s "$NEW_HASHES" ] || return 0
+    # Move the new checksums aside first: parallel uploads may append while we merge
+    mv -f "$NEW_HASHES" "$JW/new.merging" && : >> "$NEW_HASHES"
     touch "$MANIFEST"
     awk 'FILENAME == ARGV[1] { upd[substr($0, 67)] = 1; next }
-         !(substr($0, 67) in upd)' "$NEW_HASHES" "$MANIFEST" > "$JW/manifest.new"
-    cat "$NEW_HASHES" >> "$JW/manifest.new"
+         !(substr($0, 67) in upd)' "$JW/new.merging" "$MANIFEST" > "$JW/manifest.new"
+    cat "$JW/new.merging" >> "$JW/manifest.new"
     sort -k2 "$JW/manifest.new" > "$JW/manifest.sorted" \
         && cp "$JW/manifest.sorted" "$MANIFEST.tmp" && mv -f "$MANIFEST.tmp" "$MANIFEST"
-    : > "$NEW_HASHES"
+    rm -f "$JW/new.merging"
+}
+
+# Like run_copy_list, but copies up to $1 files at the same time (NAS uploads).
+# Each copy runs in its own subshell; results are counted here when it finishes.
+run_copy_list_parallel() {  # $1 = max at once, $2 = file with relative paths
+    local max="$1" s rel size rc eof=0 stop=0 busy k=0
+    local spid=() ssize=()
+    for ((s = 0; s < max; s++)); do spid[s]=""; ssize[s]=0; done
+    exec 5< "$2"
+    while :; do
+        busy=0
+        for ((s = 0; s < max; s++)); do
+            if [ -n "${spid[s]}" ]; then
+                if kill -0 "${spid[s]}" 2>/dev/null; then busy=$((busy + 1)); continue; fi
+                wait "${spid[s]}"; rc=$?
+                spid[s]=""
+                case $rc in
+                    0) COPIED=$((COPIED + 1)); COPIED_BYTES=$((COPIED_BYTES + ssize[s])) ;;
+                    2) stop=1 ;;
+                    *) FAILED=$((FAILED + 1)) ;;
+                esac
+                progress_add "${ssize[s]}"
+                k=$((k + 1)); [ $((k % 100)) -eq 0 ] && merge_manifest
+            fi
+            if [ -z "${spid[s]}" ] && [ $stop -eq 0 ] && [ $eof -eq 0 ]; then
+                if IFS= read -r -u 5 rel; then
+                    if [ -n "$rel" ]; then
+                        ssize[s]=$(file_size "$SRC/$rel")
+                        ( copy_verified "$rel" ) &
+                        spid[s]=$!
+                        busy=$((busy + 1))
+                    fi
+                else
+                    eof=1
+                fi
+            fi
+        done
+        if [ $busy -eq 0 ] && { [ $eof -eq 1 ] || [ $stop -eq 1 ]; }; then break; fi
+        sleep 0.1
+    done
+    exec 5<&-
+    progress_end
+    [ $stop -eq 1 ] && return 2
+    return 0
 }
 
 run_copy_list() {  # $1 = file with relative paths, one per line
@@ -758,7 +807,12 @@ do_sync() {
     open_progress_window
     cut -f2 "$JW/tocopy.lst" > "$JW/tocopy.paths"
     progress_start "Copying" "$n" "$need_bytes"
-    run_copy_list "$JW/tocopy.paths"; local rc=$?
+    local rc
+    if [ "$JOB_IS_NET" = 1 ] && [ "${NAS_PARALLEL:-1}" -gt 1 ] 2>/dev/null; then
+        run_copy_list_parallel "$NAS_PARALLEL" "$JW/tocopy.paths"; rc=$?
+    else
+        run_copy_list "$JW/tocopy.paths"; rc=$?
+    fi
     merge_manifest
     [ $rc -eq 2 ] && return 2
     return 0

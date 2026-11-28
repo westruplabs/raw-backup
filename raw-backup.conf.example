@@ -69,3 +69,8 @@ NAS_FULL_VERIFY_DAYS=0
 # raw-backup.sh --nas --verify-new whenever you are on a fast connection.
 # USB drives are always checked right after copying.
 NAS_VERIFY_AFTER_COPY=true
+
+# Files uploaded to the NAS at the same time. Each file costs several round
+# trips to the NAS, so over the internet small files (sidecars, previews) are
+# much faster when several go at once. 1 = one at a time.
+NAS_PARALLEL=8

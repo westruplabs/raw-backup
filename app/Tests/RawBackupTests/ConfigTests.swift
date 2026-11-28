@@ -39,6 +39,8 @@ final class ConfigTests: XCTestCase {
         XCTAssertFalse(c.nasVerifyAfterCopy)
         XCTAssertEqual(c.mirrorMaxDeletePercent, 20)
         XCTAssertEqual(c.extraLines, ["NAS_MOUNT_TIMEOUT=90"])
+        XCTAssertEqual(c.nasParallel, 8)
+        XCTAssertEqual(BackupConfig.parse("NAS_PARALLEL=3").nasParallel, 3)
         XCTAssertNil(c.validate())
     }
 

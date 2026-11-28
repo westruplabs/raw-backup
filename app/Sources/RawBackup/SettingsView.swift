@@ -261,6 +261,11 @@ struct NASTab: View {
                      ? "Säkrast, men över internet kan det nästan dubbla tiden."
                      : "Snabbare. Filerna kontrolleras senare – appen påminner dig, och du startar kontrollen när du har bra uppkoppling.")
                     .font(.caption).foregroundStyle(.secondary)
+                Stepper(value: $draft.nasParallel, in: 1...16) {
+                    Text(draft.nasParallel == 1 ? "Ladda upp en fil i taget" : "Ladda upp \(draft.nasParallel) filer samtidigt")
+                }
+                Text("Varje fil kräver flera anrop till NAS:en. Över internet går små filer mycket snabbare när flera laddas upp samtidigt.")
+                    .font(.caption).foregroundStyle(.secondary)
                 Stepper(value: $draft.nasFullVerifyDays, in: 0...365) {
                     Text(draft.nasFullVerifyDays == 0
                          ? "Fullständig kontroll av NAS-kopian: bara när jag väljer det"

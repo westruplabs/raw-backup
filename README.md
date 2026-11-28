@@ -144,6 +144,7 @@ Other settings:
 | `NAS_ASK_TIMEOUT` | `120` | Seconds to wait for an answer before skipping the NAS |
 | `NAS_FULL_VERIFY_DAYS` | `0` | Full check of NAS copies every N days, `0` = only manually |
 | `NAS_VERIFY_AFTER_COPY` | `true` | Read each file back from the NAS after upload; `false` = faster |
+| `NAS_PARALLEL` | `8` | Files uploaded to the NAS at the same time – much faster for small files over the internet |
 
 ## Usage
 

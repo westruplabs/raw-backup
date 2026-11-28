@@ -39,12 +39,13 @@ struct BackupConfig: Equatable {
     var nasAskTimeout = 120
     var nasFullVerifyDays = 0
     var nasVerifyAfterCopy = true
+    var nasParallel = 8
     var extraLines: [String] = []    // settings the app does not know, kept as they are
 
     static let knownKeys: Set<String> = [
         "JOBS", "FULL_VERIFY_DAYS", "EJECT_WHEN_DONE", "NOTIFY", "PROGRESS_WINDOW",
         "MIRROR_MAX_DELETE_PERCENT", "NAS_UPLOAD", "NAS_ASK_TIMEOUT", "NAS_FULL_VERIFY_DAYS",
-        "NAS_VERIFY_AFTER_COPY", "SRC", "VOLUME_NAME", "DEST_SUBDIR",
+        "NAS_VERIFY_AFTER_COPY", "NAS_PARALLEL", "SRC", "VOLUME_NAME", "DEST_SUBDIR",
     ]
 
     // MARK: - Reading
@@ -130,6 +131,7 @@ struct BackupConfig: Equatable {
         c.nasAskTimeout = int("NAS_ASK_TIMEOUT", 120)
         c.nasFullVerifyDays = int("NAS_FULL_VERIFY_DAYS", 0)
         c.nasVerifyAfterCopy = bool("NAS_VERIFY_AFTER_COPY", true)
+        c.nasParallel = min(max(int("NAS_PARALLEL", 8), 1), 16)
         return c
     }
 
@@ -232,6 +234,9 @@ struct BackupConfig: Equatable {
 
         # Read each file back from the NAS right after upload (false = faster)
         NAS_VERIFY_AFTER_COPY=\(nasVerifyAfterCopy)
+
+        # Files uploaded to the NAS at the same time (1 = one at a time)
+        NAS_PARALLEL=\(nasParallel)
 
         """
         if !extraLines.isEmpty {
