@@ -2,6 +2,26 @@
 
 Verified, incremental backup of folders to USB drives – and optionally a NAS – on macOS. Plug in a drive and the backup starts by itself; every copied file is checked with SHA-256 against the original. Think of it as a small, free alternative to ChronoSync's "copy + verify" for external drives.
 
+## Raw Backup app (menu bar)
+
+A small Mac app (Swedish interface, macOS 13 or later) on top of the script:
+
+- **Menu bar icon** showing status, live progress (percentage in the menu bar), the result of the last run and uploads that are not checked yet.
+- **Buttons** to run the backup, upload to the NAS, do a dry run, full checks of USB drives or the NAS, stop a running backup and open the log.
+- **Settings window** – add jobs with a folder picker, choose USB drive or NAS, turn on mirroring, and set every option without editing the config file.
+- **Progress window** that opens when there is something to copy, and offers to check new NAS uploads when it is done.
+- **Keeps itself set up** – installs and updates `raw-backup.sh` and its background services. The automatic backup still runs when a drive is plugged in, even when the app is not open.
+
+Install or update (no Apple developer signature, so install it from Terminal to avoid Gatekeeper warnings):
+
+```bash
+curl -fsSL https://github.com/westruplabs/raw-backup/releases/latest/download/Raw-Backup.zip -o /tmp/Raw-Backup.zip && ditto -x -k /tmp/Raw-Backup.zip /Applications && open "/Applications/Raw Backup.app"
+```
+
+The app is built and tested on GitHub (`app/`, `.github/workflows/build-app.yml`); each build is published under [Releases](https://github.com/westruplabs/raw-backup/releases). It uses the same config file as the script, so you can switch between the app and the command line. Runs started from the app go through a second LaunchAgent (`se.westruplabs.raw-backup.request`), so they have the same macOS permissions as the automatic backup.
+
+You can also use the script on its own, without the app, as described below.
+
 ## Features
 
 1. **Starts automatically** when a configured drive is mounted (launchd `StartOnMount`). Other drives are ignored.
