@@ -387,7 +387,7 @@ migrate_legacy_meta() {
 
 progress_start() {  # $1 label, $2 file count, $3 byte count
     PROG_LABEL="[$JOB_LABEL] $1"; PROG_PHASE="$1"; PROG_TOTAL_FILES="$2"; PROG_TOTAL_BYTES="$3"
-    PROG_DONE_FILES=0; PROG_DONE_BYTES=0; PROG_START=$SECONDS
+    PROG_DONE_FILES=0; PROG_DONE_BYTES=0; PROG_INFLIGHT=0; PROG_START=$SECONDS
     PROG_LAST_WRITE=-10; PROG_NEXT_MILESTONE=25
     mkdir -p "$(dirname "$STATUS_FILE")" 2>/dev/null
     progress_show
@@ -401,7 +401,7 @@ progress_add() {  # $1 bytes of the file just finished
 
 progress_show() {
     local elapsed=$((SECONDS - PROG_START)) out pct long short
-    out=$(awk -v d="$PROG_DONE_BYTES" -v t="$PROG_TOTAL_BYTES" -v e="$elapsed" \
+    out=$(awk -v d="$((PROG_DONE_BYTES + ${PROG_INFLIGHT:-0}))" -v t="$PROG_TOTAL_BYTES" -v e="$elapsed" \
               -v fd="$PROG_DONE_FILES" -v ft="$PROG_TOTAL_FILES" '
         function h(b,   u, i) { split("B KB MB GB TB", u, " "); i = 1
             while (b >= 1024 && i < 5) { b /= 1024; i++ }
@@ -612,9 +612,9 @@ merge_manifest() {
 # Like run_copy_list, but copies up to $1 files at the same time (NAS uploads).
 # Each copy runs in its own subshell; results are counted here when it finishes.
 run_copy_list_parallel() {  # $1 = max at once, $2 = file with relative paths
-    local max="$1" s rel size rc eof=0 stop=0 busy k=0
-    local spid=() ssize=()
-    for ((s = 0; s < max; s++)); do spid[s]=""; ssize[s]=0; done
+    local max="$1" s rel size rc eof=0 stop=0 busy k=0 last_poll=$SECONDS b r
+    local spid=() ssize=() srel=() spart=()
+    for ((s = 0; s < max; s++)); do spid[s]=""; ssize[s]=0; srel[s]=""; spart[s]=0; done
     exec 5< "$2"
     while :; do
         busy=0
@@ -623,6 +623,7 @@ run_copy_list_parallel() {  # $1 = max at once, $2 = file with relative paths
                 if kill -0 "${spid[s]}" 2>/dev/null; then busy=$((busy + 1)); continue; fi
                 wait "${spid[s]}"; rc=$?
                 spid[s]=""
+                PROG_INFLIGHT=$((PROG_INFLIGHT - spart[s])); spart[s]=0
                 case $rc in
                     0) COPIED=$((COPIED + 1)); COPIED_BYTES=$((COPIED_BYTES + ssize[s])) ;;
                     2) stop=1 ;;
@@ -635,6 +636,7 @@ run_copy_list_parallel() {  # $1 = max at once, $2 = file with relative paths
                 if IFS= read -r -u 5 rel; then
                     if [ -n "$rel" ]; then
                         ssize[s]=$(file_size "$SRC/$rel")
+                        srel[s]="$rel"
                         ( copy_verified "$rel" ) &
                         spid[s]=$!
                         busy=$((busy + 1))
@@ -645,6 +647,19 @@ run_copy_list_parallel() {  # $1 = max at once, $2 = file with relative paths
             fi
         done
         if [ $busy -eq 0 ] && { [ $eof -eq 1 ] || [ $stop -eq 1 ]; }; then break; fi
+        # Every 2 s: count what has been written of the files in progress, so the
+        # progress moves while big files upload (not only when a file is done)
+        if [ $((SECONDS - last_poll)) -ge 2 ]; then
+            last_poll=$SECONDS
+            for ((s = 0; s < max; s++)); do
+                [ -n "${spid[s]}" ] || continue
+                r="${srel[s]}"
+                b=$(file_size "$DEST/$(dirname "$r")/.$(basename "$r")$PARTIAL_SUFFIX")
+                [ "$b" -gt "${ssize[s]}" ] && b=${ssize[s]}
+                PROG_INFLIGHT=$((PROG_INFLIGHT - spart[s] + b)); spart[s]=$b
+            done
+            progress_show
+        fi
         sleep 0.1
     done
     exec 5<&-
